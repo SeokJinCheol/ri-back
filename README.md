@@ -1,5 +1,19 @@
 # Real Iron RAG Backend
 
+## Playground
+
+프로젝트의 모델을 단일 질문으로 시험하는 API입니다. 선택한 서비스·인덱스의 문서를 검색하고 질문별 히스토리를 SQLite에 저장합니다. 각 질문은 독립적으로 실행되며 이전 답변을 문맥으로 사용하지 않습니다.
+
+- `GET /api/v1/projects/{project_id}/playground/models`: 등록된 생성 모델과 서버 Ollama의 `completion` 지원 모델을 조회합니다. 로컬 연결 실패 시 등록 모델과 `local_error`를 반환합니다.
+- `POST /api/v1/projects/{project_id}/playground/responses`: `model_id`, `question`(1~4,000자), `instructions`(최대 2,000자), `max_output_tokens`(128~4,096, 기본 512), `client_request_id`(UUID)를 받습니다. 문서 질문은 `service_id`와 `index_ids`(1~100개)를 함께 전달합니다. 둘 다 생략하면 모델에 직접 질문합니다.
+- 응답에는 질문 기록 `id`, `question`, `answer`, `status`, `citations`, `model`, `provider`, `elapsed_ms`, `created_at` 및 당시 설정을 포함합니다. 출처 번호를 검증하며 검색·임베딩 호환성 검사는 기존 채팅과 동일합니다. 서비스의 검색용 임베딩 모델 설정이 필요합니다.
+- `GET /api/v1/projects/{project_id}/playground/history`: 접근 가능한 서비스와 직접 질문 중 본인의 최근 100개 기록을 반환합니다. `GET .../history/{history_id}`로 답변·출처·당시 설정을 복원합니다. 처리 중·실패 기록도 남기며 동일 요청 ID 재시도는 중복 기록을 생성하지 않습니다.
+- API는 `X-User-Email`과 프로젝트 접근 권한을 확인합니다. 문서 검색과 기록 열람은 해당 서비스 멤버십도 확인합니다. 생성자가 없는 기존 프로젝트에 한해 해당 프로젝트의 서비스 멤버십도 프로젝트 접근을 허용합니다. 임시 사용자 헤더는 실제 인증을 대신하지 않습니다.
+- 출처 본문을 히스토리에 중복 저장하지 않습니다. 열람 시 원본을 다시 확인하고 출처 문서가 삭제되거나 다른 서비스로 이동하면 해당 답변을 가립니다. 기존 채팅 기록과 문서는 유지됩니다.
+- 로컬 모델 ID는 `local:<설치 모델명>`이며 요청 시 설치 여부와 생성 기능을 다시 검사합니다. 프로젝트 밖의 등록 모델이나 임베딩 모델은 사용할 수 없습니다.
+- Playground API는 모델 설치·등록 및 서비스 모델 설정을 변경하지 않습니다. OpenAI 실행 시 등록된 서버 API 키를 사용하며 질문·지침·검색된 문서 내용이 공급자에게 전송됩니다. 공급자 처리 정책은 별도 적용됩니다.
+
+
 Python 3.11+ / FastAPI / Pydantic v2 기반의 RAG 백엔드 기본 구조입니다.
 
 ## 디렉터리 구조

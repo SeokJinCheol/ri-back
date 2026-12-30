@@ -13,7 +13,14 @@ class GenerationService:
     def __init__(self, settings):
         self.settings = settings
 
-    def generate(self, project_id: str, model_id: str, instructions: str, prompt: str) -> str:
+    def generate(
+        self,
+        project_id: str,
+        model_id: str,
+        instructions: str,
+        prompt: str,
+        max_output_tokens: int | None = None,
+    ) -> str:
         models = ModelService(self.settings)
         with closing(models.connect()) as connection:
             row = connection.execute(
@@ -22,6 +29,17 @@ class GenerationService:
             ).fetchone()
         if row is None or row['purpose'] != 'generation':
             raise DocumentError(422, '서비스 설정에서 답변 생성 모델을 선택하세요.')
+        return self._generate(dict(row), instructions, prompt, max_output_tokens)
+
+    def generate_local(
+        self, model: str, instructions: str, prompt: str, max_output_tokens: int = 512
+    ) -> str:
+        return self._generate(
+            {'provider': 'ollama', 'model': model}, instructions, prompt, max_output_tokens
+        )
+
+    def _generate(self, row, instructions, prompt, max_output_tokens=None):
+        models = ModelService(self.settings)
         try:
             with httpx.Client(timeout=self.settings.embedding_timeout_seconds) as client:
                 if row['provider'] == 'openai':
@@ -34,7 +52,7 @@ class GenerationService:
                             'instructions': instructions,
                             'input': prompt,
                             'store': False,
-                            'max_output_tokens': 4096,
+                            'max_output_tokens': max_output_tokens or 4096,
                         },
                     )
                     response.raise_for_status()
@@ -58,11 +76,16 @@ class GenerationService:
                                 {'role': 'system', 'content': instructions},
                                 {'role': 'user', 'content': prompt},
                             ],
-                            'options': {'num_predict': 2048},
+                            'options': {'num_predict': max_output_tokens or 2048},
                         },
                     )
                     response.raise_for_status()
                     data = response.json()
+                    if max_output_tokens and data.get('done_reason') == 'length':
+                        raise DocumentError(
+                            503,
+                            '최대 출력 토큰에 도달했습니다. 출력 길이를 늘리거나 더 짧게 답변하도록 요청하세요.',
+                        )
                     if not data.get('done') or data.get('done_reason') == 'length':
                         raise ValueError('Incomplete response')
                     text = data['message']['content']
