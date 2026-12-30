@@ -1,8 +1,10 @@
 import io
+import re
 import json
 import math
 import sqlite3
 from datetime import datetime, timezone
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,6 +12,7 @@ import httpx
 from pypdf import PdfReader
 
 from app.core.config import Settings
+from app.schemas.indices import IndexPolicy
 from app.schemas.documents import DocumentResponse, DocumentUpdate, ChunkPage, ChunkResponse
 
 
@@ -65,6 +68,41 @@ def chunk_text(text: str, size: int, overlap: int) -> list[str]:
             break
         start = end - overlap
     return chunks
+
+
+def policy_chunks(text: str, policy: IndexPolicy) -> list[str]:
+    if policy.chunk_strategy == 'fixed':
+        return chunk_text(text, policy.chunk_size, policy.chunk_overlap)
+    # Section boundaries include Markdown headings and Korean regulation clauses.
+    sections = (
+        re.split(r'(?m)(?=^#{1,6}\s|^제\s*\d+\s*조(?:\s|[（(]))', text)
+        if policy.chunk_strategy == 'section'
+        else [text]
+    )
+    result = []
+    for section in sections:
+        section = section.strip()
+        if not section:
+            continue
+        start = 0
+        while start < len(section):
+            end = min(start + policy.chunk_size, len(section))
+            if end < len(section):
+                # Prefer paragraph/line boundaries; split oversized lines only as fallback.
+                lower = start + max(policy.chunk_overlap + 1, policy.chunk_size // 2)
+                boundary = section.rfind('\n\n', lower, end)
+                if boundary < lower:
+                    boundary = section.rfind('\n', lower, end)
+                if boundary >= lower:
+                    end = boundary + 1
+            content = section[start:end].strip()
+            if content:
+                result.append(content)
+            if end == len(section):
+                break
+            # Keep overlap bounded and guarantee forward progress.
+            start = max(start + 1, end - policy.chunk_overlap)
+    return result
 
 
 class DocumentService:
@@ -141,7 +179,53 @@ class DocumentService:
             if "updated_at" not in index_columns:
                 connection.execute("ALTER TABLE indices ADD COLUMN updated_at TEXT")
                 connection.execute("UPDATE indices SET updated_at = created_at")
+            for name, definition in {
+                'policy': 'TEXT',
+                'policy_version': 'INTEGER NOT NULL DEFAULT 1',
+            }.items():
+                if name not in index_columns:
+                    connection.execute(f'ALTER TABLE indices ADD COLUMN {name} {definition}')
+            default_policy = IndexPolicy(
+                chunk_size=self.settings.chunk_size, chunk_overlap=self.settings.chunk_overlap
+            )
+            connection.execute(
+                'UPDATE indices SET policy = ? WHERE policy IS NULL',
+                (default_policy.model_dump_json(),),
+            )
+            for name, definition in {
+                'processing_policy': 'TEXT',
+                'policy_version': 'INTEGER NOT NULL DEFAULT 1',
+            }.items():
+                if name not in columns:
+                    connection.execute(f'ALTER TABLE documents ADD COLUMN {name} {definition}')
+            connection.execute(
+                'UPDATE documents SET processing_policy = ? WHERE processing_policy IS NULL',
+                (json.dumps(default_policy.processing(), sort_keys=True),),
+            )
         return connection
+
+    def index_policy(self, connection, project_id, index_id):
+        if index_id is None:
+            return (
+                IndexPolicy(
+                    chunk_size=self.settings.chunk_size, chunk_overlap=self.settings.chunk_overlap
+                ),
+                1,
+            )
+        self.require_index(connection, project_id, index_id)
+        row = connection.execute(
+            'SELECT policy, policy_version FROM indices WHERE id = ? AND project_id = ?',
+            (index_id, project_id),
+        ).fetchone()
+        return IndexPolicy.model_validate_json(row['policy']), row['policy_version']
+
+    def document_response(self, connection, row):
+        data = dict(row)
+        stale = False
+        if data['index_id'] is not None:
+            policy, _ = self.index_policy(connection, data['project_id'], data['index_id'])
+            stale = json.loads(data['processing_policy']) != policy.processing()
+        return DocumentResponse(**data, needs_reprocessing=stale)
 
     @staticmethod
     def require_index(connection: sqlite3.Connection, project_id: str, index_id: str):
@@ -163,7 +247,7 @@ class DocumentService:
                 + " ORDER BY created_at DESC",
                 (project_id, index_id) if index_id is not None else (project_id,),
             ).fetchall()
-            return [DocumentResponse(**dict(row)) for row in rows]
+            return [self.document_response(connection, row) for row in rows]
         finally:
             connection.close()
 
@@ -306,14 +390,10 @@ class DocumentService:
             raise DocumentError(415, "TXT, MD, PDF 파일만 업로드할 수 있습니다.")
         if len(data) > self.settings.max_upload_bytes:
             raise DocumentError(413, "파일 업로드 용량 제한을 초과했습니다.")
-        if index_id is not None:
-            connection = self.connect()
-            try:
-                self.require_index(connection, project_id, index_id)
-            finally:
-                connection.close()
+        with closing(self.connect()) as connection:
+            policy, version = self.index_policy(connection, project_id, index_id)
         text = extract_text(filename, data, self.settings.max_document_chars)
-        chunks = chunk_text(text, self.settings.chunk_size, self.settings.chunk_overlap)
+        chunks = policy_chunks(text, policy)
         vectors = self.embed(chunks)
         serialized_vectors = [json.dumps(vector, allow_nan=False) for vector in vectors]
         embedding_size = sum(len(vector.encode('utf-8')) for vector in serialized_vectors)
@@ -333,15 +413,19 @@ class DocumentService:
             created_at=now,
             updated_at=now,
             embedding_size_bytes=embedding_size,
+            policy_version=version,
         )
         connection = self.connect()
         try:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if index_id is not None:
-                    self.require_index(connection, project_id, index_id)
+                current_policy, _ = self.index_policy(connection, project_id, index_id)
+                if current_policy.processing() != policy.processing():
+                    raise DocumentError(
+                        409, '업로드 중 인덱스 분할 정책이 변경되었습니다. 다시 업로드하세요.'
+                    )
                 connection.execute(
-                    "INSERT INTO documents (id, project_id, filename, size_bytes, chunk_count, embedding_model, embedding_dimensions, created_at, embedding_provider, index_id, updated_at, embedding_size_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO documents (id, project_id, filename, size_bytes, chunk_count, embedding_model, embedding_dimensions, created_at, embedding_provider, index_id, updated_at, embedding_size_bytes, processing_policy, policy_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         document.id,
                         document.project_id,
@@ -355,6 +439,8 @@ class DocumentService:
                         document.index_id,
                         document.updated_at,
                         document.embedding_size_bytes,
+                        json.dumps(policy.processing(), sort_keys=True),
+                        version,
                     ),
                 )
                 connection.executemany(
@@ -398,7 +484,7 @@ class DocumentService:
                 row = connection.execute(
                     'SELECT * FROM documents WHERE id = ?', (document_id,)
                 ).fetchone()
-                return DocumentResponse(**dict(row))
+                return self.document_response(connection, row)
         finally:
             connection.close()
 
@@ -429,7 +515,7 @@ class DocumentService:
                 (document_id, limit, offset),
             ).fetchall()
             return ChunkPage(
-                document=DocumentResponse(**dict(row)),
+                document=self.document_response(connection, row),
                 total=row['chunk_count'],
                 offset=offset,
                 limit=limit,

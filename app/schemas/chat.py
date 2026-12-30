@@ -30,6 +30,8 @@ class Citation(BaseModel):
     content: str
     score: float
     available: bool = True
+    index_id: str | None = None
+    needs_reprocessing: bool = False
 
 
 class Answer(BaseModel):

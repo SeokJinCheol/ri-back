@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from app.core.config import Settings
-from app.schemas.indices import IndexCreate, IndexResponse
+from app.schemas.indices import IndexCreate, IndexResponse, IndexPolicy
 from app.services.documents import DocumentError, DocumentService
 from app.services.projects import ProjectService
 
@@ -11,6 +11,18 @@ from app.services.projects import ProjectService
 class IndexService:
     def __init__(self, settings: Settings):
         self.settings = settings
+
+    def policy(self, value=None):
+        return (
+            IndexPolicy.model_validate_json(value)
+            if value
+            else IndexPolicy(
+                chunk_size=self.settings.chunk_size, chunk_overlap=self.settings.chunk_overlap
+            )
+        )
+
+    def response(self, row):
+        return IndexResponse(**(dict(row) | {'policy': self.policy(row['policy'])}))
 
     def list_indices(self, project_id: str) -> list[IndexResponse]:
         with closing(DocumentService(self.settings).connect()) as connection:
@@ -20,7 +32,7 @@ class IndexService:
                 WHERE i.project_id = ? GROUP BY i.id ORDER BY i.created_at DESC, i.id''',
                 (project_id,),
             ).fetchall()
-            return [IndexResponse(**dict(row)) for row in rows]
+            return [self.response(row) for row in rows]
 
     def get_index(self, project_id: str, index_id: str) -> IndexResponse:
         with closing(DocumentService(self.settings).connect()) as connection:
@@ -32,7 +44,7 @@ class IndexService:
             ).fetchone()
             if row is None:
                 raise DocumentError(404, '인덱스를 찾을 수 없습니다.')
-            return IndexResponse(**dict(row))
+            return self.response(row)
 
     def create(self, project_id: str, payload: IndexCreate) -> IndexResponse:
         with closing(ProjectService(self.settings).connect()) as connection:
@@ -42,7 +54,7 @@ class IndexService:
                 raise DocumentError(404, '프로젝트를 찾을 수 없습니다.')
         now = datetime.now(timezone.utc).isoformat()
         index = IndexResponse(
-            **payload.model_dump(),
+            **(payload.model_dump() | {'policy': payload.policy or self.policy()}),
             id=str(uuid4()),
             project_id=project_id,
             created_at=now,
@@ -52,7 +64,7 @@ class IndexService:
             connection.execute('BEGIN IMMEDIATE')
             self.check_capacity(connection, project_id, str(payload.service_id))
             connection.execute(
-                'INSERT INTO indices (id, project_id, name, description, service_id, service_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                'INSERT INTO indices (id, project_id, name, description, service_id, service_name, created_at, updated_at, policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     index.id,
                     project_id,
@@ -62,6 +74,7 @@ class IndexService:
                     index.service_name,
                     index.created_at,
                     index.updated_at,
+                    index.policy.model_dump_json(),
                 ),
             )
         return index
@@ -100,19 +113,25 @@ class IndexService:
     def update(self, project_id: str, index_id: str, payload: IndexCreate) -> IndexResponse:
         with closing(DocumentService(self.settings).connect()) as connection, connection:
             connection.execute('BEGIN IMMEDIATE')
-            if not connection.execute(
-                'SELECT id FROM indices WHERE id = ? AND project_id = ?', (index_id, project_id)
-            ).fetchone():
+            current = connection.execute(
+                'SELECT * FROM indices WHERE id = ? AND project_id = ?', (index_id, project_id)
+            ).fetchone()
+            if current is None:
                 raise DocumentError(404, '인덱스를 찾을 수 없습니다.')
             self.check_capacity(connection, project_id, str(payload.service_id), index_id)
+            old_policy = self.policy(current['policy'])
+            policy = payload.policy or old_policy
+            version = current['policy_version'] + int(policy != old_policy)
             connection.execute(
-                'UPDATE indices SET name = ?, description = ?, service_id = ?, service_name = ?, updated_at = ? WHERE id = ? AND project_id = ?',
+                'UPDATE indices SET name = ?, description = ?, service_id = ?, service_name = ?, updated_at = ?, policy = ?, policy_version = ? WHERE id = ? AND project_id = ?',
                 (
                     payload.name,
                     payload.description,
                     str(payload.service_id),
                     payload.service_name,
                     datetime.now(timezone.utc).isoformat(),
+                    policy.model_dump_json(),
+                    version,
                     index_id,
                     project_id,
                 ),

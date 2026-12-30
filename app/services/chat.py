@@ -1,4 +1,3 @@
-import heapq
 import json
 import math
 import re
@@ -7,6 +6,8 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from app.schemas.chat import Citation, SearchRequest
+from app.schemas.indices import IndexPolicy
+from app.services.search_policy import rank_candidates
 from app.services.documents import DocumentError, DocumentService
 from app.services.generation import GenerationService
 from app.services.models import ModelService
@@ -104,8 +105,15 @@ class ChatService:
         with closing(self.connect()) as connection:
             self.require_service(connection, project_id, service_id, actor)
             self.require_indices(connection, project_id, service_id, ids)
+            policies = {
+                row['id']: IndexPolicy.model_validate_json(row['policy'])
+                for row in connection.execute(
+                    f'SELECT id, policy FROM indices WHERE project_id = ? AND id IN ({placeholders})',
+                    args,
+                )
+            }
             rows = connection.execute(
-                f'''SELECT d.id, d.filename, d.embedding_provider, d.embedding_model,
+                f'''SELECT d.id, d.filename, d.index_id, d.processing_policy, d.embedding_provider, d.embedding_model,
                 d.embedding_dimensions, c.chunk_index, c.content, c.embedding FROM documents d
                 JOIN chunks c ON c.document_id = d.id WHERE {condition}''',
                 args,
@@ -141,13 +149,16 @@ class ChatService:
                         ) from exc
                     yield (score, row['id'], row['chunk_index'], dict(row))
 
-            ranked = heapq.nlargest(top_k, scored(), key=lambda item: (item[0], item[1], -item[2]))
+            ranked = rank_candidates(scored(), policies, payload.question, top_k)
         return [
             Citation(
                 number=i + 1,
                 document_id=row['id'],
                 chunk_index=row['chunk_index'],
                 filename=row['filename'],
+                index_id=row['index_id'],
+                needs_reprocessing=json.loads(row['processing_policy'])
+                != policies[row['index_id']].processing(),
                 content=row['content'],
                 score=max(-1.0, min(1.0, score)),
             ).model_dump()
@@ -200,7 +211,7 @@ class ChatService:
         sources = json.loads(row['citations'])
         for source in sources:
             current = connection.execute(
-                '''SELECT d.filename, c.content FROM documents d JOIN indices i ON i.id = d.index_id
+                '''SELECT d.filename, d.processing_policy, i.policy, c.content FROM documents d JOIN indices i ON i.id = d.index_id
                 JOIN chunks c ON c.document_id = d.id WHERE d.id = ? AND c.chunk_index = ?
                 AND d.project_id = ? AND i.project_id = ? AND i.service_id = ?''',
                 (
@@ -215,6 +226,14 @@ class ChatService:
                 available=current is not None,
                 filename=current['filename'] if current else '열람할 수 없는 문서',
                 content=current['content'] if current else '',
+                needs_reprocessing=(
+                    (
+                        json.loads(current['processing_policy'])
+                        != IndexPolicy.model_validate_json(current['policy']).processing()
+                    )
+                    if current
+                    else False
+                ),
             )
         unavailable = any(not s['available'] for s in sources)
         return {key: row[key] for key in ('id', 'question', 'created_at')} | {

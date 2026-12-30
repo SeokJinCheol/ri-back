@@ -16,6 +16,8 @@ class DocumentResponse(BaseModel):
     created_at: str
     updated_at: str
     embedding_size_bytes: int = 0
+    policy_version: int = 1
+    needs_reprocessing: bool = False
     status: Literal["completed"] = "completed"
 
 
